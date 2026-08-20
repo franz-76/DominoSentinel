@@ -1,0 +1,403 @@
+Option Public
+Option Declare
+
+Use "LibSession"
+Use "LibSysLog"
+
+%REM
+	Agent orchestratore, server-side: enumera TUTTI gli .nsf del server
+	(NotesDbDirectory) ed esporta in DXL il design + ACL di ciascuno
+	(stesso principio di DXLExportDesign.lss, mai i documenti dati reali),
+	un file per database in EXPORT_DIR.
+
+	Deploy: su un DB DEDICATO a questo scopo (non un'app esistente) --
+	filename consigliato "domino-audit-hub.nsf", Title "Domino Audit --
+	Export Hub", cosi' e' riconoscibile a colpo d'occhio da chi
+	amministra il server come lo stesso strumento di
+	/home/francesco/claude/domino-audit (tool Ruby) e non un'app
+	applicativa qualunque. Come agent scheduled "Run on server". Il
+	firmatario deve avere almeno accesso Reader su OGNI database del
+	server per poterne leggere design e ACL -- se il server ha molte app
+	con ACL restrittive, valutare "Full Access Administration" solo per
+	la durata del test, o un utente/gruppo con Reader esplicito ovunque.
+	Questo e' un cambio di postura rispetto a DXLExportDesign.lss (un
+	agent per singolo DB, con diritti scoped a quel solo DB): un agent
+	che tocca ogni database del server e' di per se' un asset piu'
+	sensibile, va trattato come tale (chi puo' modificarlo, chi puo'
+	vederne l'output). Il nome "hub" e riconoscibile aiuta anche a
+	tenerlo fuori da eventuali estensioni future della blacklist di
+	SkipReason (analoga a mail/*.nsf), se mai questo stesso hub dovesse
+	comparire nell'elenco di NotesDbDirectory su un altro giro.
+
+	Proprieta' agent in Designer (Basics), non deducibili dal codice --
+	IMPORTANTE, causa un errore reale se sbagliate (verificato: e'
+	esattamente l'errore "AMgr: Error attempting to load agent ...:
+	Unsupported trigger and search in the background or embed" se
+	ignorato):
+	- "When should this agent run?" = Scheduled.
+	- "Which document(s) should it act on?" = None (NON il default di
+	  Designer per un agent nuovo, "Run once (@Commands may be used)" --
+	  quel target e' per esecuzione interattiva/client, incompatibile con
+	  un trigger schedulato/background). Corretto usare None perche'
+	  quest'agent non itera MAI su NotesDocumentCollection del proprio
+	  database: lavora su NotesNoteCollection (design/ACL) di database
+	  ALTRUI raggiunti via NotesDbDirectory, non sui documenti del DB hub
+	  in cui gira.
+
+	NON VERIFICATO su un server reale (nessun ambiente Domino disponibile
+	in questa sessione): la ricorsione di GetFirstDatabase/GetNextDatabase
+	nelle sottocartelle della data directory (es. mail/) e' comportamento
+	noto ma non confermato dalla documentazione consultata -- verificare
+	che compaiano davvero i DB nelle sottocartelle, altrimenti va
+	integrata una scansione filesystem esplicita (Dir$/Dir).
+
+	Cross-certificate: in ambienti multi-organizzazione, un DB firmato/con
+	ACL di un'altra organizzazione puo' far scattare una richiesta
+	interattiva di creazione cross-certificate -- che NON VA MAI generata
+	automaticamente. Subito dopo l'apertura, PRIMA di costruire la note
+	collection (quindi prima di toccare qualunque elemento firmato),
+	l'agent legge l'ACL e salta l'intero DB se trova entry con
+	organizzazione diversa da quella del server (NotesName.Organization:
+	solo parsing locale del nome, nessun lookup/verifica -- sicuro da
+	chiamare). Questo copre il trigger "per elemento firmato" osservato
+	durante un test da Designer. NON copre invece un eventuale trigger
+	gia' al semplice db.Open -- quello non e' prevenibile con i soli dati
+	disponibili in LotusScript (nessuna API espone il certificatore di un
+	DB prima di aprirlo); se si presenta anche su un vero task "Run on
+	server" (non Designer interattivo), serve una fonte di metadati
+	esterna al DB stesso, es. il Database Catalog (catalog.nsf, se
+	mantenuto sul server) interrogato PRIMA di aprire il DB target.
+
+	Output: un file <percorso-db-sanificato>_<timestamp>.dxl per ogni NSF
+	non escluso, in EXPORT_DIR. Trasporto verso la macchina che esegue il
+	tool Ruby resta a carico di chi configura l'agent.
+
+	Log via LibSysLog: system log (Print, livello INFO) + file log
+	(sottocartella "log" della data directory, livello TRACE) -- stessa
+	convenzione degli altri agent del DB. Sessione/database dell'agent
+	stesso (selfDb, organizzazione del firmatario) via LibSession; i
+	database ITERATI (uno per ogni .nsf del server) restano invece
+	parametri espliciti passati alle funzioni, perche' non sono "il
+	database corrente" nel senso di LibSession (che e' sempre e solo
+	quello dell'agent) -- confonderli sarebbe un bug.
+%END REM
+
+Const AGENT_CONTEXT          = "DXLExportAllDatabases"
+Const AGENT_SYSTEM_LOG_LEVEL = SYSLOG_LEVEL_INFO
+Const AGENT_FILE_LOG_LEVEL   = SYSLOG_LEVEL_TRACE
+
+Const CTX_INITIALIZE         = "Initialize"
+Const CTX_EXPORT_ONE_DATABASE = "ExportOneDatabase"
+
+' Cartella passata a NotesStream.Open: se relativa (come qui, con "/"
+' finale), si risolve rispetto alla DATA DIRECTORY del server Domino
+' (es. /local/notesdata/domino-audit-export/ su Linux,
+' C:\Domino\Data\domino-audit-export\ su Windows), non alla cartella del
+' DB ne' a quella del client. Creata automaticamente da EnsureExportDir
+' se non esiste ancora -- NotesStream.Open crea il FILE mancante ma non
+' le cartelle mancanti nel percorso.
+Const EXPORT_DIR = "domino-audit-export/"
+
+' DB di sistema noti da escludere di default -- punto di partenza, non
+' esaustivo: adattare al proprio server. Le mail personali (mail/*.nsf)
+' sono escluse a parte, per prefisso di percorso, non in questa lista.
+' "domino-audit-hub.nsf" e' qui come rete di sicurezza in piu' oltre al
+' confronto FilePath con selfDb in SkipReason: quel confronto gia' esclude
+' il DB corrente a prescindere dal nome, ma se mai divergesse per motivi di
+' normalizzazione del percorso (repliche, symlink) il match per nome file
+' resta comunque valido, finche' il DB si chiama cosi'.
+Private excludedFiles(12) As String
+
+Sub Initialize
+	Dim dbDir As NotesDbDirectory
+	Dim db As NotesDatabase
+	Dim selfDb As NotesDatabase
+	Dim serverOrg As String
+	Dim dataDir As String
+	Dim exportedCount As Long
+	Dim skippedCount As Long
+	Dim skippedSelfCount As Long
+	Dim skippedMailCount As Long
+	Dim skippedBlacklistCount As Long
+	Dim skippedOtherCount As Long
+	Dim reason As String
+
+	Call SysLogInit(AGENT_SYSTEM_LOG_LEVEL, AGENT_CONTEXT)
+	Call SysLogSetLogToFileLevel(AGENT_FILE_LOG_LEVEL)
+
+	InitExcludedFiles
+	Call EnsureExportDir
+
+	Set selfDb = getCurrentDatabase()
+	Set dbDir = New NotesDbDirectory("")
+	dataDir = getSession().GetEnvironmentString("Directory", True)
+	serverOrg = getCurrentUserOrganization()
+
+	Call SysLogInfoCtx("organizzazione server = '" & serverOrg & "', data directory = '" & dataDir & "'", CTX_INITIALIZE)
+
+	exportedCount = 0
+	skippedCount = 0
+	skippedSelfCount = 0
+	skippedMailCount = 0
+	skippedBlacklistCount = 0
+	skippedOtherCount = 0
+
+	Set db = dbDir.GetFirstDatabase(DATABASE)
+	Do While Not (db Is Nothing)
+		reason = SkipReason(db, selfDb)
+		If reason <> "" Then
+			skippedCount = skippedCount + 1
+			' TRACE, non INFO: su un server con centinaia di mailbox
+			' personali questo produrrebbe centinaia di righe nel log di
+			' sistema (console/agent log) ad ogni run. Va comunque nel
+			' file di log (AGENT_FILE_LOG_LEVEL = TRACE), quindi resta
+			' consultabile per capire ESATTAMENTE quali DB sono stati
+			' saltati e perche', non solo il conteggio aggregato.
+			Call SysLogTraceCtx("skip (" & reason & ") " & db.FilePath, CTX_INITIALIZE)
+			If reason = "self" Then
+				skippedSelfCount = skippedSelfCount + 1
+			ElseIf reason = "mail" Then
+				skippedMailCount = skippedMailCount + 1
+			ElseIf Left$(reason, 10) = "blacklist:" Then
+				skippedBlacklistCount = skippedBlacklistCount + 1
+			End If
+		ElseIf ExportOneDatabase(db, serverOrg, dataDir) Then
+			exportedCount = exportedCount + 1
+		Else
+			' Skip deciso dentro ExportOneDatabase (apertura fallita o
+			' cross-certificate): quella funzione logga gia' il dettaglio
+			' con SysLogWarningCtx, qui si conta solo per il riepilogo.
+			skippedCount = skippedCount + 1
+			skippedOtherCount = skippedOtherCount + 1
+		End If
+		Set db = dbDir.GetNextDatabase()
+	Loop
+
+	Call SysLogInfoCtx("esportati " & exportedCount & ", saltati " & skippedCount & _
+		" (self=" & skippedSelfCount & ", mail=" & skippedMailCount & _
+		", blacklist=" & skippedBlacklistCount & ", apertura-fallita/cross-cert=" & skippedOtherCount & _
+		"), cartella output = '" & JoinPath(dataDir, EXPORT_DIR) & "'", CTX_INITIALIZE)
+End Sub
+
+' Unisce data directory + percorso relativo per il messaggio di log --
+' NotesStream.Open continua a ricevere EXPORT_PATH cosi' com'e' (relativo,
+' risolto internamente dall'API); questa funzione serve solo a costruire
+' un path leggibile nel log, non e' usata per l'I/O.
+Function JoinPath(basePath As String, rel As String) As String
+	If Right$(basePath, 1) = "/" Or Right$(basePath, 1) = "\" Then
+		JoinPath = basePath & rel
+	Else
+		JoinPath = basePath & "/" & rel
+	End If
+End Function
+
+' MkDir fallisce se la cartella esiste gia' (Err=75) -- caso normale al
+' secondo giro dell'agent, non un errore reale: va comunque azzerato Err
+' esplicitamente dopo, altrimenti resta "stale" e puo' essere raccolto per
+' sbaglio da un controllo Err successivo non correlato (vedi
+' feedback_lotusscript_err_stale in memoria).
+Sub EnsureExportDir
+	Err = 0
+	On Error Resume Next
+	MkDir EXPORT_DIR
+	Err = 0
+	On Error Goto 0
+End Sub
+
+Sub InitExcludedFiles
+	excludedFiles(0) = "log.nsf"
+	excludedFiles(1) = "names.nsf"
+	excludedFiles(2) = "admin4.nsf"
+	excludedFiles(3) = "catalog.nsf"
+	excludedFiles(4) = "cldbdir.nsf"
+	excludedFiles(5) = "events4.nsf"
+	excludedFiles(6) = "mab.nsf"
+	excludedFiles(7) = "busytime.nsf"
+	excludedFiles(8) = "statrep.nsf"
+	excludedFiles(9) = "domlog.nsf"
+	excludedFiles(10) = "webadmin.nsf"
+	excludedFiles(11) = "dompolcy.nsf"
+	excludedFiles(12) = "domino-audit-hub.nsf"
+End Sub
+
+' Motivo per cui il DB va saltato PRIMA di provare ad aprirlo/esportarlo
+' ("self"/"mail"/"blacklist:<nome file>"), stringa vuota se non va saltato.
+' Prima era ShouldSkip As Boolean: nessuno dei tre casi qui produceva una
+' riga di log (a differenza degli skip decisi dentro ExportOneDatabase --
+' apertura fallita, cross-certificate -- che loggano con SysLogWarningCtx).
+' Su un server reale questo si e' rivelato un buco di visibilita' concreto:
+' log con "saltati 216" ma solo 13 righe "skip" nel file di log, il resto
+' silenzioso -- l'utente non poteva distinguere "216 mail personali,
+' comportamento atteso" da "qualcosa non va". Restituire il motivo invece
+' di un Boolean permette di loggarlo E di contarlo per categoria nel
+' riepilogo finale, senza duplicare le condizioni in una funzione separata.
+Function SkipReason(db As NotesDatabase, selfDb As NotesDatabase) As String
+	Dim filePath As String
+	Dim fileName As String
+	Dim i As Integer
+
+	filePath = Lcase$(db.FilePath)
+	fileName = Lcase$(db.FileName)
+
+	If db.FilePath = selfDb.FilePath Then
+		SkipReason = "self"
+		Exit Function
+	End If
+
+	' Mail personali: percorso che inizia per "mail/" o "mail\" a seconda
+	' del sistema operativo del server.
+	If Left$(filePath, 5) = "mail/" Or Left$(filePath, 5) = "mail\" Then
+		SkipReason = "mail"
+		Exit Function
+	End If
+
+	For i = 0 To Ubound(excludedFiles)
+		If fileName = excludedFiles(i) Then
+			SkipReason = "blacklist:" & fileName
+			Exit Function
+		End If
+	Next i
+
+	SkipReason = ""
+End Function
+
+Function ExportOneDatabase(db As NotesDatabase, serverOrg As String, dataDir As String) As Boolean
+	Dim collection As NotesNoteCollection
+	Dim exporter As NotesDXLExporter
+	Dim stream As NotesStream
+	Dim outPath As String
+	Dim opened As Boolean
+	Dim openErr As Integer
+	Dim foreignNames As String
+
+	ExportOneDatabase = False
+
+	Err = 0
+	On Error Resume Next
+	opened = db.Open("", "")
+	openErr = Err
+	Err = 0
+	On Error Goto ErrHandler
+
+	If Not opened Or openErr <> 0 Then
+		Call SysLogWarningCtx("skip (apertura fallita, Err=" & CStr(openErr) & ") " & db.FilePath, CTX_EXPORT_ONE_DATABASE)
+		Exit Function
+	End If
+
+	' PRIMA di toccare qualunque elemento firmato (note collection/export):
+	' se l'ACL contiene identita' di un'altra organizzazione, salta l'intero
+	' DB. Mai proseguire per un DB multi-organizzazione senza questo
+	' controllo -- vedi nota "Cross-certificate" in testa al file.
+	foreignNames = ForeignOrganizationEntries(db, serverOrg)
+	If foreignNames <> "" Then
+		Call SysLogWarningCtx("skip (organizzazione ACL diversa dal server: " & foreignNames & ") " & db.FilePath, CTX_EXPORT_ONE_DATABASE)
+		Exit Function
+	End If
+
+	outPath = EXPORT_DIR & SanitizeFileName(db.FilePath) & "_" & Format$(Now, "yyyymmdd_hhnnss") & ".dxl"
+
+	Set collection = db.CreateNoteCollection(False)
+	' Stesso principio di DXLExportDesign.lss: tutto il design possibile
+	' piu' l'ACL, mai i documenti dati reali (SelectDocuments resta False).
+	Call collection.SelectAllDesignElements(True)
+	Call collection.SelectAllAdminNotes(True)
+	Call collection.BuildCollection
+
+	If collection.Count = 0 Then
+		Call SysLogWarningCtx("nessun design element in " & db.FilePath, CTX_EXPORT_ONE_DATABASE)
+		Exit Function
+	End If
+
+	Set exporter = getSession().CreateDXLExporter(collection)
+	exporter.RichTextOption = RICHTEXTOPTION_DXL
+
+	Set stream = getSession().CreateStream
+	Call stream.Open(outPath, "UTF-8")
+	Call stream.Truncate
+
+	Call exporter.SetOutput(stream)
+	Call exporter.Process()
+	Call stream.Close
+
+	Call SysLogInfoCtx("esportato " & db.FilePath & " -> " & JoinPath(dataDir, outPath), CTX_EXPORT_ONE_DATABASE)
+	ExportOneDatabase = True
+	Exit Function
+
+ErrHandler:
+	Call SysLogErrorCtx("errore su " & db.FilePath & ": " & Error$ & " (Err=" & CStr(Err) & ")", CTX_EXPORT_ONE_DATABASE)
+	Err = 0
+	Resume Next
+End Function
+
+' Restituisce, separati da ", ", i nomi delle entry ACL la cui
+' organizzazione (NotesName.Organization -- solo parsing locale, nessun
+' lookup) e' diversa da serverOrg. Stringa vuota SOLO se l'ACL e' stata
+' letta per intero e nessuna entry e' risultata estranea. Nomi non
+' gerarchici ("-Default-", "Anonymous", gruppi flat, ecc.) non sono
+' trattati come "estranei", perche' non c'e' un'organizzazione da
+' confrontare -- restano dentro il conteggio "letto correttamente".
+'
+' Fail-safe: se la lettura dell'ACL fallisce a meta' (Err<>0), NON si
+' restituisce "" (che il chiamante legge come "nessun problema, procedi")
+' -- si restituisce un motivo esplicito, cosi' il DB viene comunque
+' saltato invece di proseguire su un controllo incompleto.
+Function ForeignOrganizationEntries(db As NotesDatabase, serverOrg As String) As String
+	Dim acl As NotesACL
+	Dim entry As NotesACLEntry
+	Dim entryName As NotesName
+	Dim entryOrg As String
+	Dim result As String
+	Dim readErr As Integer
+
+	result = ""
+
+	Err = 0
+	On Error Resume Next
+	Set acl = db.ACL
+	readErr = Err
+	Err = 0
+
+	If acl Is Nothing Or readErr <> 0 Then
+		ForeignOrganizationEntries = "ACL non leggibile (Err=" & CStr(readErr) & ")"
+		Exit Function
+	End If
+
+	Set entry = acl.GetFirstEntry()
+	Do While Not (entry Is Nothing)
+		Set entryName = New NotesName(entry.Name)
+		entryOrg = entryName.Organization
+		If entryOrg <> "" And Lcase$(entryOrg) <> Lcase$(serverOrg) Then
+			If result <> "" Then result = result & ", "
+			result = result & entry.Name
+		End If
+		Set entry = acl.GetNextEntry(entry)
+
+		readErr = Err
+		Err = 0
+		If readErr <> 0 Then
+			ForeignOrganizationEntries = "ACL letta parzialmente (Err=" & CStr(readErr) & ")"
+			Exit Function
+		End If
+	Loop
+	On Error Goto 0
+
+	ForeignOrganizationEntries = result
+End Function
+
+Function SanitizeFileName(filePath As String) As String
+	Dim result As String
+	Dim i As Integer
+	Dim c As String
+
+	result = ""
+	For i = 1 To Len(filePath)
+		c = Mid$(filePath, i, 1)
+		If c = "/" Or c = "\" Or c = " " Or c = "." Then
+			result = result & "_"
+		Else
+			result = result & c
+		End If
+	Next i
+
+	SanitizeFileName = result
+End Function

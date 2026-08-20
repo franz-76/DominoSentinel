@@ -1,0 +1,27 @@
+<?xml version='1.0' encoding='utf-8'?>
+<database xmlns='http://www.lotus.com/dxl'>
+  <acl adminserver='CN=Server1/O=smatorino' maxinternetaccess='editor'>
+    <aclentry name='-Default-' level='reader' type='unspecified' default='true'/>
+    <aclentry name='Anonymous' level='noaccess' type='unspecified'/>
+    <aclentry name='CN=admin5/O=smatorino' level='manager' type='person'/>
+    <aclentry name='LocalDomainServers' level='manager' type='servergroup'/>
+  </acl>
+  <agent name='RischioAlto' hide='v3' publicaccess='false' designerversion='12' restrictions='fulladminunrestricted'>
+    <wassignedby><name>CN=admin5/O=smatorino</name></wassignedby>
+    <trigger type='actionsmenu'/>
+    <code event='initialize'><lotusscript>Sub Initialize
+End Sub</lotusscript></code>
+  </agent>
+  <agent name='RischioBasso' hide='v3' publicaccess='false' designerversion='12'>
+    <wassignedby><name>CN=admin5/O=smatorino</name></wassignedby>
+    <trigger type='actionsmenu'/>
+    <code event='initialize'><lotusscript>Sub Initialize
+End Sub</lotusscript></code>
+  </agent>
+  <agent name='SoloSchedulato' hide='v3' publicaccess='false' designerversion='12' restrictions='fulladminunrestricted'>
+    <wassignedby><name>CN=admin5/O=smatorino</name></wassignedby>
+    <trigger type='scheduled'/>
+    <code event='initialize'><lotusscript>Sub Initialize
+End Sub</lotusscript></code>
+  </agent>
+</database>

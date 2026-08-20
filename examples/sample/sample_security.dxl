@@ -1,0 +1,29 @@
+<?xml version='1.0' encoding='utf-8'?>
+<database xmlns='http://www.lotus.com/dxl'>
+  <acl adminserver='CN=Server1/O=smatorino' maxinternetaccess='editor'>
+    <role>[Amministratori]</role>
+    <role>[Lettori]</role>
+    <aclentry name='-Default-' level='noaccess' type='unspecified' default='true'/>
+    <aclentry name='Anonymous' level='noaccess' type='unspecified'/>
+    <aclentry name='GruppoOperatori' level='author' type='persongroup' createlsjavaagents='true' deletedocs='true'>
+      <role>[Amministratori]</role>
+    </aclentry>
+    <aclentry name='CN=admin5/O=smatorino' level='manager' type='person'/>
+  </acl>
+  <agent name='AgentImpersonato' hide='v3' publicaccess='false' designerversion='12' restrictions='fulladminunrestricted' runonbehalfof='CN=admin5/O=smatorino' runaswebuser='true'>
+    <wassignedby><name>CN=admin4/O=smatorino</name></wassignedby>
+    <trigger type='actionsmenu'/>
+    <code event='initialize'><lotusscript>Sub Initialize
+End Sub</lotusscript></code>
+  </agent>
+  <form name='AnagraficaCliente' anonymous='false'>
+    <field name='NOME' type='text'/>
+    <field name='CODICE_FISCALE' type='text' seal='true'/>
+    <field name='ContrattoFirmato' type='text' sign='true'/>
+    <field name='STATO' type='text' protected='true'/>
+    <field name='ReadersList' type='readers'/>
+  </form>
+  <form name='FormAnonimo' anonymous='true'>
+    <field name='COMMENTO' type='text'/>
+  </form>
+</database>

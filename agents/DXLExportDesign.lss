@@ -1,0 +1,125 @@
+Option Public
+Option Declare
+
+Use "LibSession"
+Use "LibSysLog"
+
+%REM
+	Agent server-side: esporta in DXL TUTTO il design possibile (agent,
+	script library, form, view, subform, page, outline, frameset, risorse,
+	navigator, folder, action, database script, ecc. -- SelectAllDesignElements)
+	piu' l'ACL (SelectAllAdminNotes) del database corrente, MAI i documenti
+	dati reali, per l'audit statico GDPR/NIS2 (vedi domino-audit/).
+
+	Per scansionare TUTTI gli NSF di un server in un colpo, non solo
+	questo DB, vedi agents/DXLExportAllDatabases.lss (agent orchestratore
+	su un DB dedicato).
+
+	Deploy: importare in un agent scheduled sul DB target, "Run on
+	server" con diritti sufficienti a leggere il design (Reader dovrebbe
+	bastare anche per l'ACL -- leggerla via API non richiede Manager;
+	se la sezione <acl> risulta vuota nell'export, verificare i diritti
+	dell'identita' che ha firmato/esegue l'agent). Schedulare (es.
+	notturno).
+
+	Proprieta' agent in Designer (Basics), non deducibili dal codice --
+	IMPORTANTE, causa un errore reale se sbagliate:
+	- "When should this agent run?" = Scheduled.
+	- "Which document(s) should it act on?" = None (NON il default di
+	  Designer per un agent nuovo, "Run once (@Commands may be used)" --
+	  quel target e' per esecuzione interattiva/client, incompatibile con
+	  un trigger schedulato/background: se lasciato, l'Agent Manager
+	  rifiuta di caricare l'agent con "Unsupported trigger and search in
+	  the background or embed". Corretto usare None perche' l'agent non
+	  itera MAI su NotesDocumentCollection, solo su NotesNoteCollection
+	  per design/ACL).
+
+	Output: un unico file DXL in EXPORT_PATH, con tutto il design e l'ACL
+	del DB in un solo <database>...</database>.
+	Il trasporto di quel file dalla macchina server a quella che esegue
+	il tool Ruby (SCP/rsync/share di rete) resta a carico di chi
+	configura l'agent: qui si scrive solo su filesystem locale al server.
+
+	Log via LibSysLog: system log (Print, livello INFO) + file log
+	(sottocartella "log" della data directory, livello TRACE) -- stessa
+	convenzione degli altri agent del DB (vedi ProtocollaEmail.lss,
+	SmistaPECv2.lss, ecc.). Sessione/database correnti via LibSession
+	(getSession/getCurrentDatabase), non re-istanziati a mano.
+%END REM
+
+Const AGENT_CONTEXT          = "DXLExportDesign"
+Const AGENT_SYSTEM_LOG_LEVEL = SYSLOG_LEVEL_INFO
+Const AGENT_FILE_LOG_LEVEL   = SYSLOG_LEVEL_TRACE
+
+Const CTX_INITIALIZE = "Initialize"
+
+' Percorso passato a NotesStream.Open: se relativo (come qui), si
+' risolve rispetto alla DATA DIRECTORY del server Domino (es.
+' /local/notesdata/domino-audit-export.dxl su Linux,
+' C:\Domino\Data\domino-audit-export.dxl su Windows), non alla cartella
+' del DB ne' a quella del client. Per un percorso diverso, usare un
+' percorso assoluto esplicito.
+Const EXPORT_PATH = "domino-audit-export.dxl"
+
+Sub Initialize
+	Dim db As NotesDatabase
+	Dim collection As NotesNoteCollection
+	Dim exporter As NotesDXLExporter
+	Dim stream As NotesStream
+	Dim absPath As String
+
+	Call SysLogInit(AGENT_SYSTEM_LOG_LEVEL, AGENT_CONTEXT)
+	Call SysLogSetLogToFileLevel(AGENT_FILE_LOG_LEVEL)
+
+	Set db = getCurrentDatabase()
+	absPath = JoinPath(getSession().GetEnvironmentString("Directory", True), EXPORT_PATH)
+
+	Call SysLogInfoCtx("Avvio export design. DB=" & getCurrentDatabaseServer() & "/" & getCurrentDatabaseFileName(), CTX_INITIALIZE)
+
+	Set collection = db.CreateNoteCollection(False)
+	' SelectAllDesignElements copre in un colpo tutti i design element
+	' (agent, script library, form, view, subform, page, outline, frameset,
+	' risorse immagine/stylesheet/Java, navigator, folder, action, database
+	' script, elementi misc) -- il tool Ruby a valle filtra sul contenuto
+	' effettivo che gli serve e ignora il resto. SelectAllAdminNotes copre
+	' l'ACL (serve a capire chi puo' eseguire gli agent invocabili dal menu
+	' Actions) e le formule di replica.
+	' Deliberatamente MAI SelectDocuments: quello includerebbe i documenti
+	' dati reali (business/personali), non il design -- fuori scope per un
+	' tool di audit GDPR/NIS2, anzi l'opposto di quello che deve fare.
+	Call collection.SelectAllDesignElements(True)
+	Call collection.SelectAllAdminNotes(True)
+	Call collection.BuildCollection
+
+	If collection.Count = 0 Then
+		Call SysLogWarningCtx("nessun design element trovato in " & getCurrentDatabaseName(), CTX_INITIALIZE)
+		Exit Sub
+	End If
+
+	Set exporter = getSession().CreateDXLExporter(collection)
+	exporter.RichTextOption = RICHTEXTOPTION_DXL ' valore di default, esplicitato
+
+	Set stream = getSession().CreateStream
+	Call stream.Open(EXPORT_PATH, "UTF-8")
+	Call stream.Truncate
+
+	' Export (senza SetOutput) restituisce il DXL come String, non scrive
+	' sullo stream: serve SetOutput + Process per scrivere direttamente su file.
+	Call exporter.SetOutput(stream)
+	Call exporter.Process()
+	Call stream.Close
+
+	Call SysLogInfoCtx("esportati " & collection.Count & " design element in " & absPath, CTX_INITIALIZE)
+End Sub
+
+' Unisce data directory + percorso relativo per il messaggio di log --
+' NotesStream.Open continua a ricevere EXPORT_PATH cosi' com'e' (relativo,
+' risolto internamente dall'API); questa funzione serve solo a costruire
+' un path leggibile nel log, non e' usata per l'I/O.
+Function JoinPath(basePath As String, rel As String) As String
+	If Right$(basePath, 1) = "/" Or Right$(basePath, 1) = "\" Then
+		JoinPath = basePath & rel
+	Else
+		JoinPath = basePath & "/" & rel
+	End If
+End Function

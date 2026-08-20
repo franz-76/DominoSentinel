@@ -1,0 +1,24 @@
+<?xml version='1.0' encoding='utf-8'?>
+<database xmlns='http://www.lotus.com/dxl'>
+  <scriptlibrary name='LibOracleConfigTest'>
+    <code event='Options'>Option Public</code>
+    <code event='Declarations'>Const ORAPWD = "hunter2"</code>
+    <code event='Function getOracleQuery'>
+Function getOracleQuery(codice As String) As String
+    getOracleQuery = "SELECT * FROM CLIENTI WHERE CODICE = '" &amp; codice
+End Function
+    </code>
+  </scriptlibrary>
+  <agent name='ProtocollaEmailTest'>
+    <code event='Sub Initialize'>
+Sub Initialize
+    Call SysLogInfoCtx("invio email a " &amp; doc.EMAIL(0))
+
+    On Error Resume Next
+    MkDir logDir
+    Call SysLogErrorCtx("mkdir fallita")
+    On Error Goto 0
+End Sub
+    </code>
+  </agent>
+</database>

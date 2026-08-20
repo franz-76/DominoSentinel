@@ -1,0 +1,17 @@
+<?xml version='1.0' encoding='utf-8'?>
+<database xmlns='http://www.lotus.com/dxl'>
+  <sharedactions maxid='3'>
+    <action title='InviaPromemoria'>
+      <code event='click'><lotusscript>
+Sub Click(Source As Button)
+    Dim pwd As String
+    pwd = "hunter2"
+    Call SysLogInfoCtx("Promemoria a " &amp; doc.EMAIL(0), "InviaPromemoria")
+End Sub
+      </lotusscript></code>
+    </action>
+    <action title='ChiudiFinestra'>
+      <code event='click'><formula>@Command([FileCloseWindow])</formula></code>
+    </action>
+  </sharedactions>
+</database>
