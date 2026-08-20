@@ -439,5 +439,7 @@ examples/sample/sample_security.dxl      # fixture sintetico ACL roles/capabilit
 - Valutare un check dedicato al codice Java (`javaproject`), trovato
   nell'export reale con `--dump-raw` e oggi non analizzato da nessuno dei
   5 controlli.
-- Valutare se/quando trasformare il progetto in repo git (eventualmente
-  pushato come `gem-audit`).
+
+## Licenza
+
+MIT — vedi [LICENSE](LICENSE).
