@@ -1,14 +1,21 @@
-# domino-audit
+# DominoSentinel
 
-Prototipo: audit statico del codice (LotusScript e formula) di
-un'applicazione Domino -- script library, agent, form, view (incluse le
-action/pulsanti annidati al loro interno), le shared action e i default
-hardcoded sui campi dei form -- piu' un inventario di chi puo' eseguire
-gli agent dal menu Actions del client, per evidenza tecnica GDPR (artt.
-5, 25, 32) e NIS2 (art. 21(2)). Analogo, per Domino, a quello che
-[`nis2-gem-audit`](../nis2-gem-audit) fa per le dipendenze Ruby -- ma qui
+Audit statico del codice (LotusScript e formula) di un'applicazione
+Domino -- script library, agent, form, view (incluse le action/pulsanti
+annidati al loro interno), le shared action e i default hardcoded sui campi
+dei form -- piu' un inventario di chi puo' eseguire gli agent dal menu
+Actions del client. Individua pattern a rischio (credenziali hardcoded,
+injection, log di dati personali, gestione errori fragile) su una
+tecnologia legacy per cui non esistono strumenti di analisi statica
+moderni. Analogo, per Domino, a quello che
+[`GemSentinel`](../portfolio-gemsentinel) fa per le dipendenze Ruby -- ma qui
 non esiste un equivalente di NVD/OSV.dev per LotusScript, quindi il
 controllo e' analisi statica di pattern, non scansione CVE.
+
+Tra gli usi possibili, i pattern individuati sono utili anche come evidenza
+tecnica di conformità verso GDPR (artt. 5, 25, 32) e NIS2 (art. 21(2)) —
+non è però l'unico scopo del tool, né richiede quel contesto per essere
+utile.
 
 ## Pipeline
 
@@ -359,8 +366,8 @@ quest'applicativo -- verificato che non e' un bug del parser (i pattern
 elementi `<code>`, correttamente esclusi).
 
 L'export usato per il test (contiene codice del design di un NSF di
-produzione) e' stato spostato fuori dal repo tool, in
-`/home/francesco/claude/LotusScript/domino-audit-export.dxl`.
+produzione) non e' incluso nel repo -- solo i fixture sintetici in
+`examples/sample/`.
 
 **Nota**: quell'export non conteneva form/view/shared action/ACL (l'agent,
 all'epoca del test, selezionava solo script library + agent), quindi
